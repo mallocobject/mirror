@@ -1,8 +1,10 @@
 #pragma once
 
+#include "mirror/for_each.hpp"
 #include "mirror/function_traits.hpp"
 #include "mirror/type_list.hpp"
 #include "mirror/variable_traits.hpp"
+#include <cstddef>
 #include <functional>
 #include <string_view>
 #include <tuple>
@@ -27,38 +29,33 @@ struct BasicFieldTraits<T> : variable_traits_t<T>
 	// Implementation for variable pointers
 };
 
-inline consteval std::string_view strip_name(std::string_view name)
-{
-	if (auto idx = name.find_last_of('&'); idx != std::string_view::npos)
-	{
-		name = name.substr(idx + 1, name.length());
-	}
-	if (auto idx = name.find_last_of(':'); idx != std::string_view::npos)
-	{
-		name = name.substr(idx + 1, name.length());
-	}
-	if (auto idx = name.find_first_of(')'); idx != std::string_view::npos)
-	{
-		name = name.substr(0, idx);
-	}
-
-	return name;
-}
-
-template <typename T, typename... Attrs>
-struct FieldTraits : BasicFieldTraits<T>
+template <typename T> struct FieldTraits : BasicFieldTraits<T>
 {
 	using base = BasicFieldTraits<T>;
+	template <typename> static constexpr bool dependent_false = false;
 
-	template <typename _T, typename... _Attrs>
-	consteval FieldTraits(_T&& pointer, std::string_view name,
-						  _Attrs&&... attrs)
-		: pointer(std::forward<_T>(pointer)), name(name),
-		  attrs(std::forward<_Attrs>(attrs)...)
+	template <typename _T>
+	consteval FieldTraits(_T&& pointer, std::string_view name)
+		: pointer(std::forward<_T>(pointer)), name(name)
 	{
 	}
 
-	template <typename... Args> consteval decltype(auto) invoke(Args&&... args)
+	constexpr decltype(auto) access() const
+	{
+		if constexpr (!base::is_function)
+		{
+			return pointer;
+		}
+		else
+		{
+			static_assert(dependent_false<T>,
+						  "FieldTraits::access() called on a function member. "
+						  "Use invoke() instead.");
+		}
+	}
+
+	template <typename... Args>
+	constexpr decltype(auto) invoke(Args&&... args) const
 	{
 		if constexpr (base::is_function)
 		{
@@ -66,34 +63,49 @@ struct FieldTraits : BasicFieldTraits<T>
 		}
 		else
 		{
-			return *pointer;
+			static_assert(dependent_false<T>,
+						  "FieldTraits::invoke() called on a non-function "
+						  "member. Use access() instead.");
 		}
 	}
 
 	T pointer;
 	std::string_view name;
-	std::tuple<Attrs...> attrs;
 };
 
 template <typename _T, typename... _Attrs>
-FieldTraits(_T&&, std::string_view, _Attrs&&...)
-	-> FieldTraits<std::remove_cvref_t<_T>, std::remove_cvref_t<_Attrs>...>;
+FieldTraits(_T&&, std::string_view) -> FieldTraits<std::remove_cvref_t<_T>>;
 
-struct Foo
-{
-	int a;
-	constexpr char func(char c)
-	{
-		return c;
-	}
-};
-
-static_assert(!FieldTraits(&Foo::a, "a").is_function);
-static_assert(FieldTraits(&Foo::func, "func").is_function);
-
-inline Foo f;
-
-static_assert(FieldTraits(&Foo::func, "func").invoke(&f, 'x') == 'x');
+template <typename> struct TypeDescriptor;
 
 } // namespace details
+
+#define __FIELD(Class, name) ::mirror::details::FieldTraits(&Class::name, #name)
+
+#define __EXPAND_FIELDS(Class, ...) __FOR_EACH(__FIELD, Class, __VA_ARGS__)
+
+#define REFLECT_AUTO(Class, ...)                                               \
+	template <> struct mirror::details::TypeDescriptor<Class>                  \
+	{                                                                          \
+		static constexpr auto fields_tuple =                                   \
+			std::make_tuple(__EXPAND_FIELDS(Class, __VA_ARGS__));              \
+		static constexpr auto fields_type_list =                               \
+			mirror::convert_to<TypeList>(fields_tuple);                        \
+		template <size_t Idx, typename Object>                                 \
+		static constexpr decltype(auto) access(Object&& obj)                   \
+		{                                                                      \
+			return std::forward<Object>(obj).*                                 \
+				   std::get<Idx>(fields_tuple).access();                       \
+		}                                                                      \
+		template <size_t Idx, typename Object, typename... Args>               \
+		static constexpr decltype(auto) invoke(Object&& obj, Args&&... args)   \
+		{                                                                      \
+			return std::get<Idx>(fields_tuple)                                 \
+				.invoke(std::forward<Object>(obj),                             \
+						std::forward<Args>(args)...);                          \
+		}                                                                      \
+	};
+
+template <typename T> inline constexpr details::TypeDescriptor<T> _info;
+
 } // namespace mirror
